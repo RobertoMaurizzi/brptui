@@ -1,5 +1,6 @@
-use bevy_remote::builtin_methods::{BrpDestroyParams, BrpRemoveParams};
-use brp::{handle_components_querying, EntityMeta};
+use bevy_ecs::entity::Entity;
+use bevy_remote::builtin_methods::{BrpDespawnEntityParams, BrpRemoveComponentsParams};
+use brp::{flatten_hierarchy, handle_components_querying, search_entities, EntityMeta};
 use disqualified::ShortName;
 use inspector::{Inspector, InspectorState, ValueType};
 use keybinds::{KeybindDisplay, KeybindSet};
@@ -13,12 +14,14 @@ use ratatui::{
 };
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     net::SocketAddr,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
     },
     thread,
+    time::Duration,
 };
 
 mod brp;
@@ -47,7 +50,7 @@ impl Model {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 enum State {
     Connected {
         focus: Focus,
@@ -57,10 +60,21 @@ enum State {
         components_list: PaginatedListState,
         components_thread_quitter: Option<ThreadQuitToken>,
         inspector: InspectorState,
+        search: SearchState,
+        expanded: HashMap<Entity, bool>,
     },
-    #[default]
-    Disconnected,
+    Disconnected {
+        error: Option<String>,
+    },
     Done,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self::Disconnected {
+            error: Some(format!("Connecting to {}...", brp::DEFAULT_SOCKET)),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -78,57 +92,109 @@ enum Message {
     UpdateEntities(Vec<EntityMeta>),
     UpdateComponents(Vec<(String, Value)>),
     CommunicationFailed,
+    #[allow(dead_code)]
+    CommunicationError(String),
+    ToggleSearch,
+    SearchChar(char),
+    SearchBackspace,
+    SearchConfirm,
+    SearchEscape,
     Quit,
 }
 
-/// Areas that a user can focus on.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum Focus {
-    /// The panel listing all entities in the world.
     #[default]
     Entities,
-    /// The panel listing all (reflectable) components on the selected entity.
     Components,
-    /// The panel displaying the value of the selected component.
     Inspector,
-    /// The searchbar
     Search,
+}
+
+#[derive(Debug, Default)]
+struct SearchState {
+    query: String,
+    active: bool,
+}
+
+impl SearchState {
+    fn matches_entity(&self, entity: &EntityMeta) -> bool {
+        if !self.active || self.query.is_empty() {
+            return true;
+        }
+        let q = self.query.to_lowercase();
+        entity.name().to_lowercase().contains(&q)
+            || entity.id.to_string().contains(&q)
+    }
+
+    fn matches_component(&self, name: &str, value: &Value) -> bool {
+        if !self.active || self.query.is_empty() {
+            return true;
+        }
+        let q = self.query.to_lowercase();
+        ShortName(name).to_string().to_lowercase().contains(&q)
+            || value_to_string(value).to_lowercase().contains(&q)
+    }
+}
+
+fn value_to_string(value: &Value) -> String {
+    match value {
+        Value::Null => String::from("null"),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => arr.iter().map(value_to_string).collect::<Vec<_>>().join(", "),
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| format!("{k}: {}", value_to_string(v)))
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
 }
 
 fn main() -> std::io::Result<()> {
     let mut terminal = ratatui::init();
 
-    // Keybinds will be displayed in the order they are added
     let mut keybinds = KeybindSet::new();
     keybinds
+        .when_searching("Enter", "confirm")
+        .when_searching("Esc", "cancel")
+        .always("Enter", "expand/collapse")
         .always("s", "search")
         .when_focus("x", "despawn", [Focus::Entities])
         .when_focus("x", "remove", [Focus::Components])
         .when_focus("[]", "move page", [Focus::Entities, Focus::Components])
         .when_inspector_value("t", "toggle", [ValueType::Bool])
         .when_inspector_value("e", "edit", [ValueType::Number, ValueType::String])
-        .when_connected("hjkl/←↓↑→", "move")
+        .when_connected("←↓↑→", "move")
         .always("q", "quit");
 
     let (tx, rx) = mpsc::channel();
     let mut model = Model::new(tx.clone(), keybinds);
 
-    // Spawn crossterm event handler thread.
     let events_tx = tx.clone();
     thread::spawn(move || events::handle_events(events_tx));
 
-    // Spawn BRP entity querying thread.
     let querying_tx = tx.clone();
     thread::spawn(move || brp::handle_entity_querying(querying_tx, &model.socket));
 
-    while !matches!(model.state, State::Done) {
-        let mut next_msg = Some(rx.recv().unwrap());
+    const RENDER_INTERVAL: Duration = Duration::from_millis(100);
 
-        // Process updates as long as they return a non-None message.
-        // Render after every update so stateful widgets can update their state.
-        while let Some(msg) = next_msg {
-            next_msg = update(&mut model, msg);
-            terminal.draw(|f| view(&mut model, f))?;
+    while !matches!(model.state, State::Done) {
+        match rx.recv_timeout(RENDER_INTERVAL) {
+            Ok(msg) => {
+                let mut next_msg = Some(msg);
+                while let Some(m) = next_msg {
+                    next_msg = update(&mut model, m);
+                    terminal.draw(|f| view(&mut model, f))?;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                terminal.draw(|f| view(&mut model, f))?;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                break;
+            }
         }
     }
 
@@ -139,19 +205,18 @@ fn main() -> std::io::Result<()> {
 fn view(model: &mut Model, frame: &mut Frame) {
     let layout = Layout::default()
         .constraints([
-            Constraint::Length(1), // Header
-            Constraint::Fill(1),   // Body
-            Constraint::Length(1), // Footer
+            Constraint::Length(1),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
         ])
         .margin(1)
         .spacing(1)
         .split(frame.area());
 
-    // Header
     let text = Text::styled(" brptui ", Style::default().fg(WHITE).bg(PRIMARY_COLOR));
     frame.render_widget(Paragraph::new(text), layout[0]);
 
-    // Body
     match &mut model.state {
         State::Connected {
             focus,
@@ -160,8 +225,45 @@ fn view(model: &mut Model, frame: &mut Frame) {
             components,
             components_list,
             inspector,
+            search,
+            expanded,
             ..
         } => {
+            let search_area = layout[2];
+            let body_area = layout[1];
+
+            let search_results = if !search.query.is_empty() {
+                search_entities(entities, &search.query)
+            } else {
+                Vec::new()
+            };
+
+            let flat = flatten_hierarchy(entities, expanded);
+            let filtered: Vec<_> = flat
+                .iter()
+                .filter(|(e, _)| search.matches_entity(e))
+                .cloned()
+                .collect();
+
+            if search.active {
+                let search_text = format!("Search: {} |", search.query);
+                frame.render_widget(
+                    Paragraph::new(search_text).fg(PRIMARY_COLOR).bold(),
+                    search_area,
+                );
+            } else {
+                let search_text = if !search.query.is_empty() {
+                    format!(
+                        "Filter: \"{}\" ({} results)",
+                        search.query,
+                        search_results.len()
+                    )
+                } else {
+                    format!("{} entities", flat.len())
+                };
+                frame.render_widget(Paragraph::new(search_text).dim(), search_area);
+            }
+
             let body_layout = Layout::new(
                 Direction::Horizontal,
                 [
@@ -170,7 +272,7 @@ fn view(model: &mut Model, frame: &mut Frame) {
                     Constraint::Fill(2),
                 ],
             )
-            .split(layout[1]);
+            .split(body_area);
 
             let entities_block = Block::default()
                 .borders(Borders::RIGHT)
@@ -191,15 +293,29 @@ fn view(model: &mut Model, frame: &mut Frame) {
                     Focus::Components | Focus::Inspector
                 )));
 
-            frame.render_stateful_widget(
-                PaginatedList::new(
-                    entities.iter().map(EntityMeta::title),
-                    *focus == Focus::Entities,
-                )
-                .block(entities_block),
-                body_layout[0],
-                entities_list,
-            );
+            if !search_results.is_empty() {
+                frame.render_stateful_widget(
+                    PaginatedList::new(
+                        search_results.iter().map(|r| {
+                            r.entity.title_with_path(&r.path, true)
+                        }),
+                        *focus == Focus::Entities || *focus == Focus::Search,
+                    )
+                    .block(entities_block),
+                    body_layout[0],
+                    entities_list,
+                );
+            } else {
+                frame.render_stateful_widget(
+                    PaginatedList::new(
+                        filtered.iter().map(|(e, d)| e.title(*d)),
+                        *focus == Focus::Entities || *focus == Focus::Search,
+                    )
+                    .block(entities_block),
+                    body_layout[0],
+                    entities_list,
+                );
+            }
 
             if !components.is_empty() {
                 frame.render_stateful_widget(
@@ -225,208 +341,511 @@ fn view(model: &mut Model, frame: &mut Frame) {
                 );
             }
 
-            if let Some(selected_component) = components.get(components_list.selected()) {
-                frame.render_stateful_widget(
-                    Inspector::new(&selected_component.1, *focus == Focus::Inspector)
-                        .block(inspector_block),
-                    body_layout[2],
-                    inspector,
-                );
+            if let Some(selected_idx) = components_list.selected().checked_sub(0) {
+                if let Some((_, selected_value)) = components.get(selected_idx) {
+                    frame.render_stateful_widget(
+                        Inspector::new(selected_value, *focus == Focus::Inspector)
+                            .block(inspector_block),
+                        body_layout[2],
+                        inspector,
+                    );
+                }
             }
         }
-        State::Disconnected => {
-            frame.render_widget(Paragraph::new("Disconnected"), layout[1]);
+        State::Disconnected { error } => {
+            let error_text = error.as_deref().unwrap_or("Disconnected");
+            let lines = vec![
+                Line::from(Span::raw(error_text).bold()),
+                Line::from(""),
+                Line::from("Ensure your Bevy app has RemotePlugin + RemoteHttpPlugin enabled"),
+                Line::from(format!("and is using bevy_remote 0.18 on {}", model.socket)),
+            ];
+            frame.render_widget(Paragraph::new(lines), layout[1]);
         }
         State::Done => {}
     }
 
-    // Footer
     let active_keybinds = model.keybinds.active_keybinds(&model.state);
-    frame.render_widget(KeybindDisplay(&active_keybinds[..]), layout[2]);
+    frame.render_widget(KeybindDisplay(&active_keybinds[..]), layout[3]);
 }
 
-macro_rules! handle_movement {
-    ($state:expr, {
-        $($focus_pattern:pat => $list:ident $method:ident $(=> $after:expr)?),* $(,)?
-    }) => {
-        if let State::Connected { focus, $($list,)* .. } = $state {
-            match focus {
-                $(
-                    $focus_pattern => {
-                        $list.$method();
-                        $(return Some($after);)?
-                    }
-                )*
-                _ => {}
+// ---------------------------------------------------------------------------
+// Message preprocessing: reinterpret messages based on current state
+// ---------------------------------------------------------------------------
+
+fn preprocess_message(model: &Model, msg: Message) -> Option<Message> {
+    let search_active =
+        matches!(&model.state, State::Connected { search, .. } if search.active);
+
+    if search_active {
+        match msg {
+            Message::ToggleSearch => return Some(Message::SearchChar('s')),
+            Message::MoveLeft | Message::MoveRight => {
+                return None; // Ignore left/right while searching
             }
+            Message::MoveUp | Message::MoveDown => {
+                // Allow navigation through filtered results
+            }
+            other => return Some(other),
         }
-    };
+    }
+
+    Some(msg)
 }
+
+// ---------------------------------------------------------------------------
+// Update dispatcher
+// ---------------------------------------------------------------------------
 
 fn update(model: &mut Model, msg: Message) -> Option<Message> {
-    match (msg, &mut model.state) {
-        // Navigation between panels
-        (Message::MoveLeft, State::Connected { focus, .. }) => {
-            *focus = match *focus {
-                Focus::Components => Focus::Entities,
-                Focus::Inspector => Focus::Components,
-                _ => *focus,
-            };
+    let Some(msg) = preprocess_message(model, msg) else {
+        return None;
+    };
+
+    match msg {
+        Message::MoveLeft => handle_move_left(model),
+        Message::MoveRight => handle_move_right(model),
+        Message::MoveUp => handle_move_up(model),
+        Message::MoveDown => handle_move_down(model),
+        Message::PageUp => handle_page_up(model),
+        Message::PageDown => handle_page_down(model),
+        Message::Home => handle_home(model),
+        Message::End => handle_end(model),
+        Message::Delete => handle_delete(model),
+        Message::SpawnComponnentsThread => handle_spawn_components_thread(model),
+        Message::UpdateEntities(e) => handle_update_entities(model, e),
+        Message::UpdateComponents(c) => handle_update_components(model, c),
+        Message::CommunicationFailed => handle_communication_failed(model),
+        Message::CommunicationError(err) => handle_communication_error(model, err),
+        Message::ToggleSearch => handle_toggle_search(model),
+        Message::SearchChar(c) => handle_search_char(model, c),
+        Message::SearchBackspace => handle_search_backspace(model),
+        Message::SearchConfirm => handle_search_confirm(model),
+        Message::SearchEscape => handle_search_escape(model),
+        Message::Quit => handle_quit(model),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Navigation handlers
+// ---------------------------------------------------------------------------
+
+fn handle_move_left(model: &mut Model) -> Option<Message> {
+    if let State::Connected { focus, .. } = &mut model.state {
+        *focus = match *focus {
+            Focus::Search | Focus::Components => Focus::Entities,
+            Focus::Inspector => Focus::Components,
+            _ => *focus,
+        };
+    }
+    None
+}
+
+fn handle_move_right(model: &mut Model) -> Option<Message> {
+    if let State::Connected {
+        focus, components, ..
+    } = &mut model.state
+    {
+        *focus = match *focus {
+            Focus::Entities if !components.is_empty() => Focus::Components,
+            Focus::Components | Focus::Search => Focus::Inspector,
+            _ => *focus,
+        };
+    }
+    None
+}
+
+fn handle_move_up(model: &mut Model) -> Option<Message> {
+    if let State::Connected { focus, .. } = &model.state {
+        match focus {
+            Focus::Entities | Focus::Search => {
+                handle_entity_list_movement(model, |list| list.select_previous());
+                return Some(Message::SpawnComponnentsThread);
+            }
+            Focus::Components => {
+                if let State::Connected { components_list, .. } = &mut model.state {
+                    components_list.select_previous();
+                }
+            }
+            Focus::Inspector => {
+                if let State::Connected { inspector, .. } = &mut model.state {
+                    inspector.select_previous();
+                }
+            }
         }
+    }
+    None
+}
 
-        (
-            Message::MoveRight,
-            State::Connected {
-                focus, components, ..
-            },
-        ) => {
-            *focus = match *focus {
-                Focus::Entities if !components.is_empty() => Focus::Components,
-                Focus::Components => Focus::Inspector,
-                _ => *focus,
-            };
+fn handle_move_down(model: &mut Model) -> Option<Message> {
+    if let State::Connected { focus, .. } = &model.state {
+        match focus {
+            Focus::Entities | Focus::Search => {
+                handle_entity_list_movement(model, |list| list.select_next());
+                return Some(Message::SpawnComponnentsThread);
+            }
+            Focus::Components => {
+                if let State::Connected { components_list, .. } = &mut model.state {
+                    components_list.select_next();
+                }
+            }
+            Focus::Inspector => {
+                if let State::Connected { inspector, .. } = &mut model.state {
+                    inspector.select_next();
+                }
+            }
         }
+    }
+    None
+}
 
-        (Message::MoveLeft | Message::MoveRight, _) => {}
-
-        // Movement within panels
-        (Message::MoveUp, state) => {
-            handle_movement!(state, {
-                Focus::Entities => entities_list select_previous => Message::SpawnComponnentsThread,
-                Focus::Components => components_list select_previous,
-                Focus::Inspector => inspector select_previous,
-            });
+fn handle_page_up(model: &mut Model) -> Option<Message> {
+    if let State::Connected { focus, .. } = &model.state {
+        match focus {
+            Focus::Entities | Focus::Search => {
+                handle_entity_list_movement(model, |list| list.select_previous_page());
+                return Some(Message::SpawnComponnentsThread);
+            }
+            Focus::Components => {
+                if let State::Connected { components_list, .. } = &mut model.state {
+                    components_list.select_previous_page();
+                }
+            }
+            Focus::Inspector => {}
         }
+    }
+    None
+}
 
-        (Message::MoveDown, state) => {
-            handle_movement!(state, {
-                Focus::Entities => entities_list select_next => Message::SpawnComponnentsThread,
-                Focus::Components => components_list select_next,
-                Focus::Inspector => inspector select_next,
-            });
+fn handle_page_down(model: &mut Model) -> Option<Message> {
+    if let State::Connected { focus, .. } = &model.state {
+        match focus {
+            Focus::Entities | Focus::Search => {
+                handle_entity_list_movement(model, |list| list.select_next_page());
+                return Some(Message::SpawnComponnentsThread);
+            }
+            Focus::Components => {
+                if let State::Connected { components_list, .. } = &mut model.state {
+                    components_list.select_next_page();
+                }
+            }
+            Focus::Inspector => {}
         }
+    }
+    None
+}
 
-        (Message::PageUp, state) => {
-            handle_movement!(state, {
-                Focus::Entities => entities_list select_previous_page => Message::SpawnComponnentsThread,
-                Focus::Components => components_list select_previous_page,
-            });
+fn handle_home(model: &mut Model) -> Option<Message> {
+    if let State::Connected { focus, .. } = &model.state {
+        match focus {
+            Focus::Entities | Focus::Search => {
+                handle_entity_list_movement(model, |list| list.select_first());
+            }
+            Focus::Components => {
+                if let State::Connected { components_list, .. } = &mut model.state {
+                    components_list.select_first();
+                }
+            }
+            Focus::Inspector => {
+                if let State::Connected { inspector, .. } = &mut model.state {
+                    inspector.select_first();
+                }
+            }
         }
+    }
+    None
+}
 
-        (Message::PageDown, state) => {
-            handle_movement!(state, {
-                Focus::Entities => entities_list select_next_page => Message::SpawnComponnentsThread,
-                Focus::Components => components_list select_next_page,
-            });
+fn handle_end(model: &mut Model) -> Option<Message> {
+    if let State::Connected { focus, .. } = &model.state {
+        match focus {
+            Focus::Entities | Focus::Search => {
+                handle_entity_list_movement(model, |list| list.select_last());
+            }
+            Focus::Components => {
+                if let State::Connected { components_list, .. } = &mut model.state {
+                    components_list.select_last();
+                }
+            }
+            Focus::Inspector => {
+                if let State::Connected { inspector, .. } = &mut model.state {
+                    inspector.select_last();
+                }
+            }
         }
+    }
+    None
+}
 
-        (Message::Home, state) => {
-            handle_movement!(state, {
-                Focus::Entities => entities_list select_first,
-                Focus::Components => components_list select_first,
-                Focus::Inspector => inspector select_first,
-            });
-        }
+fn handle_entity_list_movement(model: &mut Model, movement: impl FnOnce(&mut PaginatedListState)) {
+    if let State::Connected { entities_list, .. } = &mut model.state {
+        movement(entities_list);
+    }
+}
 
-        (Message::End, state) => {
-            handle_movement!(state, {
-                Focus::Entities => entities_list select_last,
-                Focus::Components => components_list select_last,
-                Focus::Inspector => inspector select_last,
-            });
-        }
+// ---------------------------------------------------------------------------
+// Operation handlers
+// ---------------------------------------------------------------------------
 
-        // Deletion operations
-        (
-            Message::Delete,
-            State::Connected {
-                focus,
-                entities,
-                entities_list,
-                components,
-                components_list,
-                ..
-            },
-        ) => {
-            let socket = model.socket;
-            match focus {
-                Focus::Entities => {
-                    let entity = entities.remove(entities_list.selected()).id;
+fn handle_delete(model: &mut Model) -> Option<Message> {
+    let socket = model.socket;
+
+    if let State::Connected {
+        focus,
+        entities,
+        entities_list,
+        components,
+        components_list,
+        expanded,
+        search,
+        ..
+    } = &model.state
+    {
+        match focus {
+            Focus::Entities | Focus::Search => {
+                let search_results = if !search.query.is_empty() {
+                    search_entities(entities, &search.query)
+                } else {
+                    Vec::new()
+                };
+
+                let entity = if !search_results.is_empty() {
+                    search_results.get(entities_list.selected()).map(|r| r.entity.id)
+                } else {
+                    let flat = flatten_hierarchy(entities, expanded);
+                    let filtered: Vec<_> = flat
+                        .iter()
+                        .filter(|(e, _)| search.matches_entity(e))
+                        .collect();
+                    filtered.get(entities_list.selected()).map(|(e, _)| e.id)
+                };
+
+                if let Some(entity) = entity {
                     thread::spawn(move || {
-                        let _ = brp::destroy_request(&socket, BrpDestroyParams { entity });
+                        let _ = brp::destroy_request(&socket, BrpDespawnEntityParams { entity });
                     });
                 }
-                Focus::Components => {
-                    let entity = entities[entities_list.selected()].id;
-                    let (component, _) = components.remove(components_list.selected());
+            }
+            Focus::Components => {
+                let filtered: Vec<_> = components
+                    .iter()
+                    .filter(|(n, v)| search.matches_component(n, v))
+                    .collect();
+                if let Some((component, _)) = filtered.get(components_list.selected()) {
+                    let flat = flatten_hierarchy(entities, expanded);
+                    let entity = flat[entities_list.selected()].0.id;
+                    let component = component.clone();
                     thread::spawn(move || {
                         let _ = brp::remove_request(
                             &socket,
-                            BrpRemoveParams {
+                            BrpRemoveComponentsParams {
                                 entity,
-                                components: vec![component.to_owned()],
+                                components: vec![component],
                             },
                         );
                     });
                 }
-                _ => {}
             }
+            Focus::Inspector => {}
         }
-        (Message::Delete, _) => {}
+    }
+    None
+}
 
-        // Thread management
-        (
-            Message::SpawnComponnentsThread,
-            State::Connected {
-                entities,
-                entities_list,
-                components_thread_quitter,
-                ..
-            },
-        ) => {
-            if let Some(quitter) = components_thread_quitter {
-                quitter.quit();
-            }
+fn handle_spawn_components_thread(model: &mut Model) -> Option<Message> {
+    if let State::Connected {
+        entities,
+        entities_list,
+        expanded,
+        components_thread_quitter,
+        search,
+        ..
+    } = &mut model.state
+    {
+        if let Some(quitter) = components_thread_quitter {
+            quitter.quit();
+        }
+
+        let search_results = if !search.query.is_empty() {
+            search_entities(entities, &search.query)
+        } else {
+            Vec::new()
+        };
+
+        let entity = if !search_results.is_empty() {
+            search_results.get(entities_list.selected()).map(|r| r.entity.id)
+        } else {
+            let flat = flatten_hierarchy(entities, expanded);
+            flat.get(entities_list.selected()).map(|(e, _)| e.id)
+        };
+
+        if let Some(entity) = entity {
             let tx = model.message_tx.clone();
             let socket = model.socket;
-            let entity = entities[entities_list.selected()].id;
             let quitter = ThreadQuitToken::new();
             *components_thread_quitter = Some(quitter.clone());
             thread::spawn(move || handle_components_querying(tx, &socket, entity, quitter));
         }
-        (Message::SpawnComponnentsThread, _) => {}
+    }
+    None
+}
 
-        // State updates
-        (Message::UpdateEntities(new_entities), State::Connected { entities, .. }) => {
-            *entities = new_entities;
-        }
-        (Message::UpdateEntities(new_entities), _) => {
-            model.state = State::Connected {
-                focus: Focus::default(),
-                entities: new_entities,
-                entities_list: PaginatedListState::default(),
-                components: Vec::new(),
-                components_list: PaginatedListState::default(),
-                components_thread_quitter: None,
-                inspector: InspectorState::default(),
-            };
-            return Some(Message::SpawnComponnentsThread);
-        }
+// ---------------------------------------------------------------------------
+// Update handlers
+// ---------------------------------------------------------------------------
 
-        (Message::UpdateComponents(new_components), State::Connected { components, .. }) => {
-            *components = new_components;
+fn handle_update_entities(model: &mut Model, new_entities: Vec<EntityMeta>) -> Option<Message> {
+    if let State::Connected {
+        entities, expanded, ..
+    } = &mut model.state
+    {
+        let old_expanded = expanded.clone();
+        *entities = new_entities;
+        expanded.clear();
+        for (e, v) in old_expanded {
+            if entities.iter().any(|ent| ent.id == e) {
+                expanded.insert(e, v);
+            }
         }
-        (Message::UpdateComponents(_), _) => {}
+    } else {
+        model.state = State::Connected {
+            focus: Focus::default(),
+            entities: new_entities,
+            entities_list: PaginatedListState::default(),
+            components: Vec::new(),
+            components_list: PaginatedListState::default(),
+            components_thread_quitter: None,
+            inspector: InspectorState::default(),
+            search: SearchState::default(),
+            expanded: HashMap::new(),
+        };
+        return Some(Message::SpawnComponnentsThread);
+    }
+    None
+}
 
-        // State transitions
-        (Message::CommunicationFailed, _) => {
-            model.state = State::Disconnected;
-        }
-        (Message::Quit, _) => {
-            model.state = State::Done;
-        }
+fn handle_update_components(model: &mut Model, new_components: Vec<(String, Value)>) -> Option<Message> {
+    if let State::Connected { components, .. } = &mut model.state {
+        *components = new_components;
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Error handlers
+// ---------------------------------------------------------------------------
+
+fn handle_communication_failed(model: &mut Model) -> Option<Message> {
+    model.state = State::Disconnected {
+        error: Some(format!(
+            "Cannot connect to {}.\nEnsure the Bevy app is running with bevy_remote 0.18.",
+            model.socket
+        )),
     };
+    None
+}
 
+fn handle_communication_error(model: &mut Model, err: String) -> Option<Message> {
+    model.state = State::Disconnected { error: Some(err) };
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Search handlers
+// ---------------------------------------------------------------------------
+
+fn handle_toggle_search(model: &mut Model) -> Option<Message> {
+    if let State::Connected { search, focus, .. } = &mut model.state {
+        if search.active {
+            search.active = false;
+        } else {
+            search.active = true;
+            search.query.clear();
+            *focus = Focus::Search;
+        }
+    }
+    None
+}
+
+fn handle_search_char(model: &mut Model, c: char) -> Option<Message> {
+    if let State::Connected { search, .. } = &mut model.state {
+        if search.active {
+            search.query.push(c);
+        }
+    }
+    None
+}
+
+fn handle_search_backspace(model: &mut Model) -> Option<Message> {
+    if let State::Connected { search, .. } = &mut model.state {
+        if search.active {
+            search.query.pop();
+        }
+    }
+    None
+}
+
+fn handle_search_confirm(model: &mut Model) -> Option<Message> {
+    if let State::Connected {
+        search,
+        focus,
+        entities,
+        entities_list,
+        expanded,
+        ..
+    } = &mut model.state
+    {
+        if search.active {
+            let search_results = if !search.query.is_empty() {
+                search_entities(entities, &search.query)
+            } else {
+                Vec::new()
+            };
+
+            if let Some(result) = search_results.get(entities_list.selected()) {
+                for ancestor in &result.ancestors {
+                    expanded.insert(*ancestor, true);
+                }
+            }
+
+            search.active = false;
+            if matches!(focus, Focus::Search) {
+                *focus = Focus::Entities;
+            }
+        } else {
+            let flat = flatten_hierarchy(entities, expanded);
+            if let Some((entity, _)) = flat.get(entities_list.selected()) {
+                if !entity.children.is_empty() {
+                    let is_expanded = expanded.get(&entity.id).copied().unwrap_or(false);
+                    expanded.insert(entity.id, !is_expanded);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn handle_search_escape(model: &mut Model) -> Option<Message> {
+    if let State::Connected { search, focus, .. } = &mut model.state {
+        if search.active {
+            search.active = false;
+            search.query.clear();
+            if matches!(focus, Focus::Search) {
+                *focus = Focus::Entities;
+            }
+        } else {
+            search.query.clear();
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle handlers
+// ---------------------------------------------------------------------------
+
+fn handle_quit(model: &mut Model) -> Option<Message> {
+    model.state = State::Done;
     None
 }
 
