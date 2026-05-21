@@ -3,16 +3,19 @@ use anyhow::anyhow;
 use bevy_ecs::entity::Entity;
 use bevy_remote::{
     builtin_methods::{
-        BrpDestroyParams, BrpGetParams, BrpGetResponse, BrpListParams, BrpListResponse, BrpQuery,
-        BrpQueryFilter, BrpQueryParams, BrpQueryResponse, BrpRemoveParams,
+        BrpDespawnEntityParams, BrpGetComponentsParams, BrpGetComponentsResponse,
+        BrpListComponentsParams, BrpListComponentsResponse, BrpQuery, BrpQueryFilter,
+        BrpQueryParams, BrpQueryResponse, BrpRemoveComponentsParams, ComponentSelector,
     },
     BrpPayload, BrpRequest,
 };
+use crate::PRIMARY_COLOR;
 use ratatui::{
     style::Stylize,
     text::{Line, Span},
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::collections::HashMap;
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::mpsc,
@@ -23,23 +26,175 @@ pub const DEFAULT_SOCKET: SocketAddr =
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 15702);
 pub const QUERY_COOLDOWN: Duration = Duration::from_millis(100);
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct EntityMeta {
     pub id: Entity,
     pub name: Option<String>,
+    pub parent: Option<Entity>,
+    pub children: Vec<Entity>,
 }
 
 impl EntityMeta {
-    pub fn title(&self) -> Line {
+    pub fn title(&self, depth: usize) -> Line<'_> {
+        let indent = if depth == 0 {
+            String::new()
+        } else {
+            let mut s = String::new();
+            for _ in 0..depth - 1 {
+                s.push_str("  ");
+            }
+            s.push_str("└─ ");
+            s
+        };
         Line::from(vec![
+            Span::raw(indent),
             Span::raw(self.name()).bold(),
             Span::raw(" "),
             Span::raw(self.id.to_string()).dim(),
         ])
     }
 
+    pub fn title_with_path<'a>(&self, path: &'a [String], is_match: bool) -> Line<'a> {
+        let mut spans = Vec::new();
+        for (i, segment) in path.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::raw(" > ").dim());
+            }
+            if i == path.len() - 1 && is_match {
+                spans.push(Span::raw(segment).fg(PRIMARY_COLOR).bold());
+            } else {
+                spans.push(Span::raw(segment).dim());
+            }
+        }
+        spans.push(Span::raw(" "));
+        spans.push(Span::raw(self.id.to_string()).dim());
+        Line::from(spans)
+    }
+
     pub fn name(&self) -> String {
         self.name.clone().unwrap_or_else(|| String::from("Entity"))
+    }
+}
+
+pub fn flatten_hierarchy(
+    entities: &[EntityMeta],
+    expanded: &HashMap<Entity, bool>,
+) -> Vec<(EntityMeta, usize)> {
+    let entity_map: HashMap<Entity, &EntityMeta> =
+        entities.iter().map(|e| (e.id, e)).collect();
+    let roots: Vec<&EntityMeta> = entities
+        .iter()
+        .filter(|e| e.parent.is_none())
+        .collect();
+    let mut result = Vec::new();
+    for root in roots {
+        flatten_entity(root, &entity_map, expanded, &mut result, 0);
+    }
+    result
+}
+
+pub struct SearchResult {
+    pub entity: EntityMeta,
+    pub path: Vec<String>,
+    pub ancestors: Vec<Entity>,
+}
+
+pub fn search_entities(
+    entities: &[EntityMeta],
+    query: &str,
+) -> Vec<SearchResult> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+
+    let entity_map: HashMap<Entity, &EntityMeta> =
+        entities.iter().map(|e| (e.id, e)).collect();
+    let q = query.to_lowercase();
+
+    let mut results = Vec::new();
+    for entity in entities {
+        let name = entity.name().to_lowercase();
+        let id_str = entity.id.to_string();
+
+        if name.contains(&q) || id_str.contains(&q) {
+            let path = build_entity_path(entity, &entity_map);
+            let ancestors = build_ancestor_list(entity, &entity_map);
+            results.push(SearchResult {
+                entity: entity.clone(),
+                path,
+                ancestors,
+            });
+        }
+    }
+
+    results.sort_by(|a, b| {
+        let a_name = a.entity.name().to_lowercase();
+        let b_name = b.entity.name().to_lowercase();
+        let a_starts = a_name.starts_with(&q);
+        let b_starts = b_name.starts_with(&q);
+
+        match (a_starts, b_starts) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => a_name.cmp(&b_name),
+        }
+    });
+
+    results
+}
+
+fn build_entity_path(entity: &EntityMeta, entity_map: &HashMap<Entity, &EntityMeta>) -> Vec<String> {
+    let mut path = Vec::new();
+    let mut current = entity;
+
+    loop {
+        path.push(current.name());
+        if let Some(parent_id) = current.parent {
+            if let Some(parent) = entity_map.get(&parent_id) {
+                current = parent;
+                continue;
+            }
+        }
+        break;
+    }
+
+    path.reverse();
+    path
+}
+
+fn build_ancestor_list(entity: &EntityMeta, entity_map: &HashMap<Entity, &EntityMeta>) -> Vec<Entity> {
+    let mut ancestors = Vec::new();
+    let mut current = entity;
+
+    loop {
+        if let Some(parent_id) = current.parent {
+            ancestors.push(parent_id);
+            if let Some(parent) = entity_map.get(&parent_id) {
+                current = parent;
+                continue;
+            }
+        }
+        break;
+    }
+
+    ancestors.reverse();
+    ancestors
+}
+
+fn flatten_entity<'a>(
+    entity: &'a EntityMeta,
+    entity_map: &HashMap<Entity, &'a EntityMeta>,
+    expanded: &HashMap<Entity, bool>,
+    out: &mut Vec<(EntityMeta, usize)>,
+    depth: usize,
+) {
+    out.push((entity.clone(), depth));
+    if expanded.get(&entity.id).copied().unwrap_or(false) {
+        for child_id in &entity.children {
+            if let Some(child) = entity_map.get(child_id) {
+                flatten_entity(child, entity_map, expanded, out, depth + 1);
+            }
+        }
     }
 }
 
@@ -49,36 +204,66 @@ impl EntityMeta {
 /// main thread to be handled.
 pub fn handle_entity_querying(tx: mpsc::Sender<Message>, socket: &SocketAddr) {
     let mut last_time = Instant::now();
+    let mut was_connected = false;
     loop {
         let params = BrpQueryParams {
             data: BrpQuery {
-                option: vec!["bevy_core::name::Name".to_string()],
+                option: ComponentSelector::Paths(vec![
+                    "bevy_ecs::name::Name".to_string(),
+                    "bevy_ecs::hierarchy::ChildOf".to_string(),
+                    "bevy_ecs::hierarchy::Children".to_string(),
+                ]),
                 ..Default::default()
             },
             filter: BrpQueryFilter::default(),
+            strict: false,
         };
 
         if let Ok(response) = query_request(socket, params) {
-            let mut entities: Vec<_> = response
+            was_connected = true;
+            let entities: Vec<EntityMeta> = response
                 .iter()
-                .map(|row| EntityMeta {
-                    id: row.entity,
-                    name: row
+                .map(|row| {
+                    let name = row
                         .components
-                        .get("bevy_core::name::Name")
-                        .map(|name| name.get("name").unwrap().as_str().unwrap().to_string()),
+                        .get("bevy_ecs::name::Name")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let parent = row
+                        .components
+                        .get("bevy_ecs::hierarchy::ChildOf")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| Entity::from_bits(n));
+                    let children = row
+                        .components
+                        .get("bevy_ecs::hierarchy::Children")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|e| e.as_u64().map(|n| Entity::from_bits(n)))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    EntityMeta {
+                        id: row.entity,
+                        name,
+                        parent,
+                        children,
+                    }
                 })
                 .collect();
 
-            entities.sort_by_key(|e| e.id);
             tx.send(Message::UpdateEntities(entities)).unwrap();
         } else {
-            tx.send(Message::CommunicationFailed).unwrap();
+            if was_connected {
+                was_connected = false;
+                tx.send(Message::CommunicationFailed).unwrap();
+            }
         };
 
-        // Sleep for the remaining time until the next query.
-        std::thread::sleep(QUERY_COOLDOWN.saturating_sub(last_time.elapsed()));
+        let elapsed = last_time.elapsed();
         last_time = Instant::now();
+        std::thread::sleep(QUERY_COOLDOWN.saturating_sub(elapsed));
     }
 }
 
@@ -88,12 +273,12 @@ pub fn handle_components_querying(
     entity: Entity,
     quit: ThreadQuitToken,
 ) {
-    let Ok(components) = list_request(socket, BrpListParams { entity }) else {
+    let Ok(components) = list_request(socket, BrpListComponentsParams { entity }) else {
         tx.send(Message::CommunicationFailed).unwrap();
         return;
     };
 
-    let params = BrpGetParams {
+    let params = BrpGetComponentsParams {
         entity,
         components,
         strict: false,
@@ -105,7 +290,7 @@ pub fn handle_components_querying(
             return;
         }
 
-        if let Ok(BrpGetResponse::Lenient {
+        if let Ok(BrpGetComponentsResponse::Lenient {
             components,
             errors: _,
         }) = get_request(socket, params.clone())
@@ -119,22 +304,25 @@ pub fn handle_components_querying(
             return;
         }
 
-        // Sleep for the remaining time until the next query.
-        std::thread::sleep(QUERY_COOLDOWN.saturating_sub(last_time.elapsed()));
+        let elapsed = last_time.elapsed();
         last_time = Instant::now();
+        std::thread::sleep(QUERY_COOLDOWN.saturating_sub(elapsed));
     }
 }
 
-/// Post a `bevy/get` request.
-pub fn get_request(socket: &SocketAddr, params: BrpGetParams) -> anyhow::Result<BrpGetResponse> {
-    request::<BrpGetParams, BrpGetResponse>(
+/// Post a `world.get_components` request.
+pub fn get_request(
+    socket: &SocketAddr,
+    params: BrpGetComponentsParams,
+) -> anyhow::Result<BrpGetComponentsResponse> {
+    request::<BrpGetComponentsParams, BrpGetComponentsResponse>(
         socket,
-        bevy_remote::builtin_methods::BRP_GET_METHOD,
+        bevy_remote::builtin_methods::BRP_GET_COMPONENTS_METHOD,
         params,
     )
 }
 
-/// Post a `bevy/query` request.
+/// Post a `world.query` request.
 pub fn query_request(
     socket: &SocketAddr,
     params: BrpQueryParams,
@@ -146,29 +334,38 @@ pub fn query_request(
     )
 }
 
-/// Post a `bevy/destroy` request.
-pub fn destroy_request(socket: &SocketAddr, params: BrpDestroyParams) -> anyhow::Result<()> {
-    request::<BrpDestroyParams, ()>(
+/// Post a `world.despawn_entity` request.
+pub fn destroy_request(
+    socket: &SocketAddr,
+    params: BrpDespawnEntityParams,
+) -> anyhow::Result<()> {
+    request::<BrpDespawnEntityParams, ()>(
         socket,
-        bevy_remote::builtin_methods::BRP_DESTROY_METHOD,
+        bevy_remote::builtin_methods::BRP_DESPAWN_COMPONENTS_METHOD,
         params,
     )
 }
 
-/// Post a `bevy/remove` request.
-pub fn remove_request(socket: &SocketAddr, params: BrpRemoveParams) -> anyhow::Result<()> {
-    request::<BrpRemoveParams, ()>(
+/// Post a `world.remove_components` request.
+pub fn remove_request(
+    socket: &SocketAddr,
+    params: BrpRemoveComponentsParams,
+) -> anyhow::Result<()> {
+    request::<BrpRemoveComponentsParams, ()>(
         socket,
-        bevy_remote::builtin_methods::BRP_REMOVE_METHOD,
+        bevy_remote::builtin_methods::BRP_REMOVE_COMPONENTS_METHOD,
         params,
     )
 }
 
-/// Post a `bevy/list` request.
-pub fn list_request(socket: &SocketAddr, params: BrpListParams) -> anyhow::Result<BrpListResponse> {
-    request::<BrpListParams, BrpListResponse>(
+/// Post a `world.list_components` request.
+pub fn list_request(
+    socket: &SocketAddr,
+    params: BrpListComponentsParams,
+) -> anyhow::Result<BrpListComponentsResponse> {
+    request::<BrpListComponentsParams, BrpListComponentsResponse>(
         socket,
-        bevy_remote::builtin_methods::BRP_LIST_METHOD,
+        bevy_remote::builtin_methods::BRP_LIST_COMPONENTS_METHOD,
         params,
     )
 }
@@ -185,7 +382,7 @@ fn request<Params: Serialize, Response: DeserializeOwned>(
         params: Some(serde_json::to_value(params)?),
     };
 
-    let response = ureq::post(&format!("http://{socket}"))
+    let response = ureq::post(&format!("http://{socket}/"))
         .send_json(request)?
         .into_json::<BrpResponse>()?;
 
