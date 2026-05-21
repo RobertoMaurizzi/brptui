@@ -4,8 +4,6 @@ use crate::Message;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::sync::mpsc;
 
-/// Resulting [`Message`]s will be sent using the given [`mpsc::Sender`] to the
-/// main thread to be handled.
 pub fn handle_events(tx: mpsc::Sender<Message>) {
     loop {
         let message = match event::read().unwrap() {
@@ -20,18 +18,29 @@ pub fn handle_events(tx: mpsc::Sender<Message>) {
 }
 
 fn handle_key(key: event::KeyEvent) -> Option<Message> {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('c') => Some(Message::Quit),
+            _ => None,
+        };
+    }
+
     match key.code {
-        KeyCode::Left | KeyCode::Char('h') => Some(Message::MoveLeft),
-        KeyCode::Right | KeyCode::Char('l') => Some(Message::MoveRight),
-        KeyCode::Up | KeyCode::Char('k') => Some(Message::MoveUp),
-        KeyCode::Down | KeyCode::Char('j') => Some(Message::MoveDown),
-        KeyCode::PageUp | KeyCode::Char('[') => Some(Message::PageUp),
-        KeyCode::PageDown | KeyCode::Char(']') => Some(Message::PageDown),
+        KeyCode::Left => Some(Message::MoveLeft),
+        KeyCode::Right => Some(Message::MoveRight),
+        KeyCode::Up => Some(Message::MoveUp),
+        KeyCode::Down => Some(Message::MoveDown),
+        KeyCode::PageUp => Some(Message::PageUp),
+        KeyCode::PageDown => Some(Message::PageDown),
         KeyCode::Home => Some(Message::Home),
         KeyCode::End => Some(Message::End),
         KeyCode::Delete | KeyCode::Char('x') => Some(Message::Delete),
-        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Some(Message::Quit),
         KeyCode::Char('q') => Some(Message::Quit),
+        KeyCode::Char('s') => Some(Message::ToggleSearch),
+        KeyCode::Enter => Some(Message::SearchConfirm),
+        KeyCode::Esc => Some(Message::SearchEscape),
+        KeyCode::Backspace => Some(Message::SearchBackspace),
+        KeyCode::Char(c) => Some(Message::SearchChar(c)),
         _ => None,
     }
 }
