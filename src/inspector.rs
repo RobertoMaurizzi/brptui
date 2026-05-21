@@ -85,7 +85,7 @@ impl StatefulWidget for Inspector<'_> {
                 y: area.y + y as u16,
             };
 
-            let selected = self.focused && line.path == state.selected_path();
+            let selected = self.focused && state.selected_path().is_some_and(|p| p == line.path);
 
             // Since the indent is just blank space there is no point rendering anything and the
             // space can just be subtracted from the lines rect.
@@ -134,6 +134,9 @@ impl InspectorState {
     }
 
     pub fn select_next(&mut self) {
+        if self.value_types.is_empty() {
+            return;
+        }
         self.selected = (self.selected + 1).min(self.value_types.len() - 1);
     }
 
@@ -142,15 +145,18 @@ impl InspectorState {
     }
 
     pub fn select_last(&mut self) {
+        if self.value_types.is_empty() {
+            return;
+        }
         self.selected = self.value_types.len() - 1;
     }
 
-    pub fn selected_path(&self) -> &str {
-        &self.paths[self.selected]
+    pub fn selected_path(&self) -> Option<&str> {
+        self.paths.get(self.selected).map(|s| s.as_str())
     }
 
-    pub fn selected_value_type(&self) -> ValueType {
-        self.value_types[self.selected]
+    pub fn selected_value_type(&self) -> Option<ValueType> {
+        self.value_types.get(self.selected).copied()
     }
 
     fn update_paths(&mut self, flat_map: &[InspectorLine]) {
@@ -222,7 +228,7 @@ enum PrimitiveValue<'a> {
     String(&'a str),
 }
 
-fn flatten_value(value: &Value) -> Vec<InspectorLine> {
+fn flatten_value(value: &Value) -> Vec<InspectorLine<'_>> {
     let mut flat_map = Vec::new();
     flatten_value_inner(None, value, &mut flat_map, String::new(), 0);
     flat_map
