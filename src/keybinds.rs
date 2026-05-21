@@ -19,6 +19,7 @@ pub enum KeybindCondition {
     Connected,
     Focus(Vec<Focus>),
     InspectorValue(Vec<ValueType>),
+    Searching,
 }
 
 // Collection of keybinds with helper methods
@@ -80,6 +81,14 @@ impl KeybindSet {
         )
     }
 
+    pub fn when_searching(
+        &mut self,
+        keys: impl Into<String>,
+        description: impl Into<String>,
+    ) -> &mut Self {
+        self.add(keys, description, KeybindCondition::Searching)
+    }
+
     // Get active keybinds based on current state
     pub fn active_keybinds(&self, state: &State) -> Vec<(&str, &str)> {
         self.keybinds
@@ -100,10 +109,19 @@ impl KeybindSet {
                     } = state
                     {
                         if *focus == Focus::Inspector {
-                            return values.contains(&inspector.selected_value_type());
+                            if let Some(vt) = inspector.selected_value_type() {
+                                return values.contains(&vt);
+                            }
                         }
                     }
                     false
+                }
+                KeybindCondition::Searching => {
+                    if let State::Connected { search, .. } = state {
+                        search.active
+                    } else {
+                        false
+                    }
                 }
             })
             .map(|kb| (kb.keys.as_str(), kb.description.as_str()))
