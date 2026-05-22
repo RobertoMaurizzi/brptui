@@ -20,13 +20,6 @@ This document describes how `brptui` communicates with Bevy applications using t
 | Protocol | HTTP POST |
 | Format | JSON-RPC 2.0 |
 
-The socket address is defined as a constant in `src/brp.rs`:
-
-```rust
-pub const DEFAULT_SOCKET: SocketAddr =
-    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 15702);
-```
-
 ## JSON-RPC Request Format
 
 All BRP requests follow the JSON-RPC 2.0 specification:
@@ -40,27 +33,31 @@ All BRP requests follow the JSON-RPC 2.0 specification:
 }
 ```
 
-The `request()` function in `brp.rs` (line 176-198) constructs and sends these requests:
+The `request()` function in `brp.rs` constructs and sends these requests:
 
 1. Builds a `BrpRequest` struct with the method name and serialized params
-2. POSTs to `http://127.0.0.1:15702` using `ureq`
+2. POSTs to `http://127.0.0.1:15702/` using `ureq`
 3. Deserializes the response into a custom `BrpResponse` struct
 4. Extracts the result payload or returns an error
 
 ### Why a Custom `BrpResponse`?
 
-The `bevy_remote::BrpResponse` type uses `&'static str` for method names, which cannot be deserialized from JSON. `brptui` defines its own `BrpResponse` struct (line 201-206) that mirrors the original but uses owned `String` types.
+The `bevy_remote::BrpResponse` type uses `&'static str` for method names, which cannot be deserialized from JSON. `brptui` defines its own `BrpResponse` struct that mirrors the original but uses owned `String` types.
 
 ## Supported BRP Methods
 
 ### `world.query`
 
-Queries entities matching component filters. Used by the entity polling thread.
+Queries all entities, requesting optional `Name`, `ChildOf`, and `Children` components. Used by the entity polling thread to build the hierarchy tree.
 
 ```rust
 BrpQueryParams {
     data: BrpQuery {
-        option: ComponentSelector::Paths(vec!["bevy_core::name::Name"]),  // optional components
+        option: ComponentSelector::Paths(vec![
+            "bevy_ecs::name::Name",
+            "bevy_ecs::hierarchy::ChildOf",
+            "bevy_ecs::hierarchy::Children",
+        ]),
         ..Default::default()
     },
     filter: BrpQueryFilter::default(),  // no filter = all entities
@@ -68,11 +65,11 @@ BrpQueryParams {
 }
 ```
 
-Returns a list of entity rows, each containing the entity ID and requested component data.
+Returns a list of entity rows, each containing the entity ID and requested component data. The `Name` value is a direct string, `ChildOf` is a u64 entity ID, and `Children` is an array of u64 entity IDs.
 
 ### `world.list_components`
 
-Lists all registered component types present on a specific entity. Used once when an entity is selected.
+Lists all registered component types present on a specific entity. Called once when an entity is selected.
 
 ```rust
 BrpListComponentsParams { entity: Entity }
@@ -139,11 +136,10 @@ The entity thread tracks whether it was previously connected using a `was_connec
 
 ## HTTP Client
 
-`brptui` uses `ureq` (v2.12.1) as its HTTP client with these features:
+`brptui` uses `ureq` as its HTTP client:
 - `json` feature enabled for automatic JSON serialization/deserialization
 - `default-features = false` (no TLS needed for localhost communication)
-
-`ureq` is a synchronous HTTP client, making it suitable for use in background threads without async runtime overhead.
+- Synchronous, suitable for background threads without async runtime overhead
 
 ## Bevy App Requirements
 
@@ -168,5 +164,3 @@ This requires the `bevy_remote` feature enabled on the `bevy` crate:
 [dependencies]
 bevy = { version = "0.18", features = ["bevy_remote"] }
 ```
-
-**Note**: `brptui` uses `bevy_remote` 0.18 which uses `world.*` method names. Bevy apps using older versions (0.15 and earlier) use `bevy/*` method names and are incompatible.

@@ -19,7 +19,7 @@ A [Bevy Remote Protocol](https://bevyengine.org/news/bevy-0-15/#bevy-remote-prot
 
 ```
 ┌─────────────────────────────────────────────────────────┐
-│  brptui                                                  │  Header
+│  brptui                                                 │  Header
 ├──────────────┬──────────────┬───────────────────────────┤
 │  Entities    │  Components  │  Inspector                │  Body
 │  (tree)      │  (list)      │  (selected value)         │
@@ -85,9 +85,13 @@ A [Bevy Remote Protocol](https://bevyengine.org/news/bevy-0-15/#bevy-remote-prot
 
 ## Usage
 
-### 1. Enable BRP in your Bevy app
+### Enable BRP in your Bevy app
 
-Add `bevy_remote` to your project:
+There are 2 options here: the first is to use Bevy's default plugins for BRP.
+
+#### Option 1
+
+Add `bevy_remote` feature to Bevy in your project Cargo.toml file:
 
 ```toml
 [dependencies]
@@ -109,7 +113,7 @@ fn main() {
 }
 ```
 
-### 2. (Optional alternative) Add bevy_brp_extras for enhanced features
+#### Option 2
 
 For additional BRP capabilities like clean shutdown, screenshots, input simulation, and diagnostics, add the optional `bevy_brp_extras` crate:
 
@@ -132,7 +136,7 @@ app.add_plugins(BrpExtrasPlugin);
 
 This is typically gated behind a dev feature so it's only included in development builds.
 
-> **Note:** `bevy_brp_extras` is also the backend for the [Bevy BRP MCP](https://github.com/anomalyco/opencode) tools, enabling AI assistants to interact with your running game — taking screenshots, simulating input, querying entities, and more.
+> **Note:** `bevy_brp_extras` is also the backend for the [Bevy BRP MCP](https://github.com/anomalyco/opencode) tools, enabling AI assistants to interact with your running game — examining entities and their components, taking screenshots, simulating input, and more.
 
 ### 3. Run brptui
 

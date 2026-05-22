@@ -11,7 +11,7 @@ Detailed documentation for each source module in `brptui`.
 2. Builds the keybind configuration
 3. Creates an MPSC channel for inter-thread messaging
 4. Spawns the event handler thread and entity query thread
-5. Enters the main event loop: receive message → update state → render → repeat
+5. Enters the main event loop: receive message → preprocess → update → render → repeat
 6. Restores terminal on exit
 
 ### State Management
@@ -27,23 +27,24 @@ struct Model {
 }
 ```
 
-### Update Function
+### Update Pipeline
 
-`fn update(model, msg)` is the core state transition function. It pattern-matches on `(message, state)` pairs to handle:
+Messages flow through two stages:
 
-- **Panel navigation**: `MoveLeft`/`MoveRight` shift focus between Entities → Components → Inspector
-- **List navigation**: `MoveUp`/`MoveDown`/`PageUp`/`PageDown`/`Home`/`End` operate on the currently focused list
-- **Deletion**: `Delete` despawns entities (in Entities panel) or removes components (in Components panel) via background threads
-- **Component thread management**: `SpawnComponnentsThread` kills the old component polling thread and spawns a new one for the newly selected entity
-- **State updates**: `UpdateEntities` and `UpdateComponents` replace data from background threads
-- **State transitions**: `CommunicationFailed` → Disconnected, `Quit` → Done
+1. **`preprocess_message()`** — Reinterprets messages based on current state. When search is active, arrow up/down still navigate the entity list, but arrow left/right are ignored.
+2. **`update()`** — Dispatches to focused handler functions (`handle_move_up`, `handle_search_char`, etc.)
+
+This separation keeps the state machine maintainable as features grow.
 
 ### View Function
 
-`fn view(model, frame)` renders the three-panel layout using ratatui:
+`fn view(model, frame)` renders the four-section layout using ratatui:
 - Header: "brptui" label with green background
 - Body: Three columns (Entities | Components | Inspector) with ratio 1:1:2
+- Search bar: Shows active search input or filter summary with result count
 - Footer: Active keybinds displayed via `KeybindDisplay` widget
+
+When a search query is active, the entity panel switches from the hierarchy tree to a flat list of search results, each showing the full parent path (e.g., `World > Ldtk Level > Player`).
 
 ### `ThreadQuitToken`
 
@@ -53,20 +54,6 @@ A thread-safe cancellation token using `Arc<AtomicBool>`:
 - `should_quit()`: Returns the current flag value
 
 Used to gracefully shut down component polling threads when the user selects a different entity.
-
-### `handle_movement!` Macro
-
-A macro that reduces boilerplate for movement handling. It pattern-matches on the current focus and calls the appropriate method on the corresponding list state:
-
-```rust
-handle_movement!(state, {
-    Focus::Entities => entities_list select_previous => Message::SpawnComponnentsThread,
-    Focus::Components => components_list select_previous,
-    Focus::Inspector => inspector select_previous,
-});
-```
-
-The optional `=> Message::...` suffix triggers a follow-up message after the movement (used to respawn the component thread when entity selection changes).
 
 ---
 
@@ -81,17 +68,30 @@ The optional `=> Message::...` suffix triggers a follow-up message after the mov
 
 ### `EntityMeta`
 
-Struct holding entity identification data:
+Struct holding entity identification and hierarchy data:
 - `id: Entity` - The Bevy entity ID
 - `name: Option<String>` - Optional name from the `Name` component
+- `parent: Option<Entity>` - Parent entity from `ChildOf`
+- `children: Vec<Entity>` - Child entities from `Children`
 
-Provides `title()` for rendering (bold name + dimmed ID) and `name()` which defaults to "Entity" if no name is set.
+Provides:
+- `title(depth)` — Renders with tree indentation and `└─` prefix
+- `title_with_path(path, is_match)` — Renders search results with parent chain, matched entity highlighted in green
+
+### Hierarchy Functions
+
+| Function | Purpose |
+|----------|---------|
+| `flatten_hierarchy(entities, expanded)` | Converts the entity tree into a flat list with depth, respecting expansion state |
+| `search_entities(entities, query)` | Searches ALL entities (even collapsed), returns results with parent paths and ancestor lists |
+| `build_entity_path(entity, map)` | Walks up the parent chain to build a path like `["World", "Level", "Player"]` |
+| `build_ancestor_list(entity, map)` | Collects ancestor entity IDs for auto-expansion on search confirm |
 
 ### Public Functions
 
 | Function | Purpose |
 |----------|---------|
-| `handle_entity_querying(tx, socket)` | Background thread: polls `world.query` every ~100ms |
+| `handle_entity_querying(tx, socket)` | Background thread: polls `world.query` every ~100ms for Name, ChildOf, Children |
 | `handle_components_querying(tx, socket, entity, quit)` | Background thread: polls `world.get_components` for a specific entity |
 | `get_request(socket, params)` | Sends `world.get_components` request |
 | `query_request(socket, params)` | Sends `world.query` request |
@@ -101,9 +101,9 @@ Provides `title()` for rendering (bold name + dimmed ID) and `name()` which defa
 
 ### Private Functions
 
-`fn request<Params, Response>(socket, method, params)` - Generic JSON-RPC request handler:
+`fn request<Params, Response>(socket, method, params)` — Generic JSON-RPC request handler:
 1. Constructs `BrpRequest` with method name and serialized params
-2. POSTs to `http://{socket}` via `ureq`
+2. POSTs to `http://{socket}/` via `ureq`
 3. Deserializes response into `BrpResponse`
 4. Returns the result payload or an error
 
@@ -121,18 +121,23 @@ Runs in a background thread. Blocks on `crossterm::event::read()` and maps key p
 
 | Key(s) | Message |
 |--------|---------|
-| `h` / `←` | `MoveLeft` |
-| `l` / `→` | `MoveRight` |
-| `k` / `↑` | `MoveUp` |
-| `j` / `↓` | `MoveDown` |
-| `[` / `PageUp` | `PageUp` |
-| `]` / `PageDown` | `PageDown` |
+| `←` | `MoveLeft` |
+| `→` | `MoveRight` |
+| `↑` | `MoveUp` |
+| `↓` | `MoveDown` |
+| `PageUp` | `PageUp` |
+| `PageDown` | `PageDown` |
 | `Home` | `Home` |
 | `End` | `End` |
 | `x` / `Delete` | `Delete` |
+| `s` | `ToggleSearch` |
+| `Enter` | `SearchConfirm` |
+| `Esc` | `SearchEscape` |
+| `Backspace` | `SearchBackspace` |
+| Any char | `SearchChar(c)` |
 | `q` / `Ctrl+C` | `Quit` |
 
-Only processes `KeyEventKind::Press` events (ignores repeat and release).
+Only arrow keys are used for navigation (no `hjkl`). Character keys are always sent as `SearchChar`, which the state machine interprets contextually.
 
 ---
 
@@ -151,8 +156,8 @@ PaginatedList::new(items, focused)
 ### `PaginatedListState`
 
 Tracks selection and pending cursor movements:
-- `selected: usize` - Currently selected item index
-- `cursor_move: Option<CursorMove>` - Pending movement (applied during render)
+- `selected: usize` — Currently selected item index
+- `cursor_move: Option<CursorMove>` — Pending movement (applied during render)
 
 Movement methods set `cursor_move` which is applied in `render()`:
 
@@ -183,10 +188,12 @@ A custom `StatefulWidget` that renders a `serde_json::Value` as a navigable tree
 ### `InspectorState`
 
 Tracks selection within the flattened JSON tree:
-- `selected: usize` - Index into the selectable items
-- `paths: Vec<String>` - JSON paths for each selectable item
-- `value_types: Vec<ValueType>` - Types of each selectable item
-- `scroll: usize` - Scroll offset for keeping selection visible
+- `selected: usize` — Index into the selectable items
+- `paths: Vec<String>` — JSON paths for each selectable item
+- `value_types: Vec<ValueType>` — Types of each selectable item
+- `scroll: usize` — Scroll offset for keeping selection visible
+
+`selected_path()` and `selected_value_type()` return `Option` to handle empty selections safely.
 
 ### `ValueType`
 
@@ -222,14 +229,16 @@ Represents a single keybind with keys, description, and a condition for when it'
 | `Connected` | Only when connected to a Bevy app |
 | `Focus(Vec<Focus>)` | Only when a specific panel is focused |
 | `InspectorValue(Vec<ValueType>)` | Only when inspector shows a specific value type |
+| `Searching` | Only when search input is active |
 
 ### `KeybindSet`
 
 Collection of keybinds with builder methods:
-- `always(keys, desc)` - Always visible
-- `when_connected(keys, desc)` - Only when connected
-- `when_focus(keys, desc, [focuses])` - Only in specific panels
-- `when_inspector_value(keys, desc, [types])` - Only for specific JSON types
+- `always(keys, desc)` — Always visible
+- `when_connected(keys, desc)` — Only when connected
+- `when_focus(keys, desc, [focuses])` — Only in specific panels
+- `when_inspector_value(keys, desc, [types])` — Only for specific JSON types
+- `when_searching(keys, desc)` — Only when search is active
 
 `active_keybinds(state)` filters keybinds based on the current application state.
 
@@ -237,6 +246,6 @@ Collection of keybinds with builder methods:
 
 A ratatui `Widget` that renders active keybinds in the footer:
 ```
-s search  x despawn  hjkl move  q quit
+Enter: expand/collapse  s: search  x: despawn  ←↓↑→: move  q: quit
 ```
-Keys are bold, descriptions are dim, separated by bullet points.
+Keys are bold, descriptions are dim, separated by two-space gaps.
