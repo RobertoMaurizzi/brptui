@@ -129,26 +129,29 @@ impl StatefulWidget for PaginatedList<'_> {
 
         // Render items
         for (n, line) in page_items.iter().enumerate() {
-            let mut item_area = Rect {
+            let row_y = area.y + n as u16;
+            let marker_pos = ratatui::layout::Position { x: area.x, y: row_y };
+
+            // Always reserve 2 chars for the selection marker column
+            buf[marker_pos].set_char(' ');
+
+            let item_area = Rect {
                 height: 1,
-                width: area.width,
-                x: area.x,
-                y: area.y + n as u16,
+                width: area.width.saturating_sub(2),
+                x: area.x + 2,
+                y: row_y,
             };
-            if n != page_selected {
-                line.render(item_area, buf);
-            } else {
+
+            if n == page_selected {
                 let style = if self.focused {
                     Style::default().fg(PRIMARY_COLOR)
                 } else {
                     Style::default()
                 };
-                buf[item_area.as_position()]
-                    .set_char('>')
-                    .set_style(style.bold());
-                item_area.x += 2;
-                item_area.width -= 2;
+                buf[marker_pos].set_char('>').set_style(style.bold());
                 line.clone().style(style).render(item_area, buf);
+            } else {
+                line.render(item_area, buf);
             }
         }
 

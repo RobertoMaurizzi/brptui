@@ -46,12 +46,16 @@ impl EntityMeta {
             s.push_str("└─ ");
             s
         };
-        Line::from(vec![
+        let mut spans = vec![
             Span::raw(indent),
             Span::raw(self.name()).bold(),
-            Span::raw(" "),
-            Span::raw(self.id.to_string()).dim(),
-        ])
+        ];
+        if !self.children.is_empty() {
+            spans.push(Span::raw(format!(" ({})", self.children.len())).dim());
+        }
+        spans.push(Span::raw(" "));
+        spans.push(Span::raw(self.id.to_string()).dim());
+        Line::from(spans)
     }
 
     pub fn title_with_path<'a>(&self, path: &'a [String], is_match: bool) -> Line<'a> {
@@ -65,6 +69,9 @@ impl EntityMeta {
             } else {
                 spans.push(Span::raw(segment).dim());
             }
+        }
+        if !self.children.is_empty() {
+            spans.push(Span::raw(format!(" ({})", self.children.len())).dim());
         }
         spans.push(Span::raw(" "));
         spans.push(Span::raw(self.id.to_string()).dim());
