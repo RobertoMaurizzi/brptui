@@ -1,3 +1,4 @@
+use crate::PRIMARY_COLOR;
 use crate::{Message, ThreadQuitToken};
 use anyhow::anyhow;
 use bevy_ecs::entity::Entity;
@@ -9,7 +10,6 @@ use bevy_remote::{
     },
     BrpPayload, BrpRequest,
 };
-use crate::PRIMARY_COLOR;
 use ratatui::{
     style::Stylize,
     text::{Line, Span},
@@ -46,10 +46,7 @@ impl EntityMeta {
             s.push_str("└─ ");
             s
         };
-        let mut spans = vec![
-            Span::raw(indent),
-            Span::raw(self.name()).bold(),
-        ];
+        let mut spans = vec![Span::raw(indent), Span::raw(self.name()).bold()];
         if !self.children.is_empty() {
             spans.push(Span::raw(format!(" ({})", self.children.len())).dim());
         }
@@ -87,12 +84,8 @@ pub fn flatten_hierarchy(
     entities: &[EntityMeta],
     expanded: &HashMap<Entity, bool>,
 ) -> Vec<(EntityMeta, usize)> {
-    let entity_map: HashMap<Entity, &EntityMeta> =
-        entities.iter().map(|e| (e.id, e)).collect();
-    let roots: Vec<&EntityMeta> = entities
-        .iter()
-        .filter(|e| e.parent.is_none())
-        .collect();
+    let entity_map: HashMap<Entity, &EntityMeta> = entities.iter().map(|e| (e.id, e)).collect();
+    let roots: Vec<&EntityMeta> = entities.iter().filter(|e| e.parent.is_none()).collect();
     let mut result = Vec::new();
     for root in roots {
         flatten_entity(root, &entity_map, expanded, &mut result, 0);
@@ -106,16 +99,12 @@ pub struct SearchResult {
     pub ancestors: Vec<Entity>,
 }
 
-pub fn search_entities(
-    entities: &[EntityMeta],
-    query: &str,
-) -> Vec<SearchResult> {
+pub fn search_entities(entities: &[EntityMeta], query: &str) -> Vec<SearchResult> {
     if query.is_empty() {
         return Vec::new();
     }
 
-    let entity_map: HashMap<Entity, &EntityMeta> =
-        entities.iter().map(|e| (e.id, e)).collect();
+    let entity_map: HashMap<Entity, &EntityMeta> = entities.iter().map(|e| (e.id, e)).collect();
     let q = query.to_lowercase();
 
     let mut results = Vec::new();
@@ -150,7 +139,10 @@ pub fn search_entities(
     results
 }
 
-fn build_entity_path(entity: &EntityMeta, entity_map: &HashMap<Entity, &EntityMeta>) -> Vec<String> {
+fn build_entity_path(
+    entity: &EntityMeta,
+    entity_map: &HashMap<Entity, &EntityMeta>,
+) -> Vec<String> {
     let mut path = Vec::new();
     let mut current = entity;
 
@@ -169,7 +161,10 @@ fn build_entity_path(entity: &EntityMeta, entity_map: &HashMap<Entity, &EntityMe
     path
 }
 
-fn build_ancestor_list(entity: &EntityMeta, entity_map: &HashMap<Entity, &EntityMeta>) -> Vec<Entity> {
+fn build_ancestor_list(
+    entity: &EntityMeta,
+    entity_map: &HashMap<Entity, &EntityMeta>,
+) -> Vec<Entity> {
     let mut ancestors = Vec::new();
     let mut current = entity;
 
@@ -342,10 +337,7 @@ pub fn query_request(
 }
 
 /// Post a `world.despawn_entity` request.
-pub fn destroy_request(
-    socket: &SocketAddr,
-    params: BrpDespawnEntityParams,
-) -> anyhow::Result<()> {
+pub fn destroy_request(socket: &SocketAddr, params: BrpDespawnEntityParams) -> anyhow::Result<()> {
     request::<BrpDespawnEntityParams, ()>(
         socket,
         bevy_remote::builtin_methods::BRP_DESPAWN_COMPONENTS_METHOD,
@@ -383,7 +375,6 @@ fn request<Params: Serialize, Response: DeserializeOwned>(
     params: Params,
 ) -> anyhow::Result<Response> {
     let request = BrpRequest {
-        jsonrpc: String::from("2.0"),
         method: String::from(method),
         id: None,
         params: Some(serde_json::to_value(params)?),
