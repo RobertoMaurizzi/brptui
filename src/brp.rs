@@ -20,7 +20,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashMap;
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::mpsc,
+    sync::{mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -259,13 +259,44 @@ fn flatten_entity<'a>(
 ///
 /// Resulting [`Message`]s will be sent using the given [`mpsc::Sender`] to the
 /// main thread to be handled.
-pub fn handle_entity_querying(tx: mpsc::Sender<Message>, socket: &SocketAddr) {
+pub fn handle_entity_querying(
+    tx: mpsc::Sender<Message>,
+    socket: &SocketAddr,
+    search_query: Arc<Mutex<Option<String>>>,
+) {
     let mut last_time = Instant::now();
     let mut was_connected = false;
+    let mut all_component_types: Option<Vec<String>> = None;
     loop {
+        let mut has_types: Vec<String> = Vec::new();
+        if let Ok(guard) = search_query.lock() {
+            if let Some(ref q) = guard.as_ref() {
+                if !q.is_empty() {
+                    if all_component_types.is_none() {
+                        if let Ok(types) = list_all_components_request(socket) {
+                            all_component_types = Some(types);
+                        }
+                    }
+                    if let Some(ref types) = all_component_types {
+                        let q_lower = q.to_lowercase();
+                        has_types = types
+                            .iter()
+                            .filter(|t| t.to_lowercase().contains(&q_lower))
+                            .cloned()
+                            .collect();
+                    }
+                }
+            }
+        }
+
         let params = BrpQueryParams {
             data: BrpQuery {
-                option: ComponentSelector::All,
+                option: ComponentSelector::Paths(vec![
+                    "bevy_ecs::name::Name".to_string(),
+                    "bevy_ecs::hierarchy::ChildOf".to_string(),
+                    "bevy_ecs::hierarchy::Children".to_string(),
+                ]),
+                has: has_types.clone(),
                 ..Default::default()
             },
             filter: BrpQueryFilter::default(),
@@ -297,8 +328,12 @@ pub fn handle_entity_querying(tx: mpsc::Sender<Message>, socket: &SocketAddr) {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let component_names: Vec<String> =
-                        row.components.keys().cloned().collect();
+                    let component_names: Vec<String> = row
+                        .has
+                        .iter()
+                        .filter(|(_, v)| v.as_bool().unwrap_or(false))
+                        .map(|(k, _)| k.clone())
+                        .collect();
                     EntityMeta {
                         id: row.entity,
                         name,
@@ -420,6 +455,15 @@ pub fn list_request(
         socket,
         bevy_remote::builtin_methods::BRP_LIST_COMPONENTS_METHOD,
         params,
+    )
+}
+
+/// Post a `world.list_components` request with no params to list all registered component types.
+pub fn list_all_components_request(socket: &SocketAddr) -> anyhow::Result<BrpListComponentsResponse> {
+    request::<(), BrpListComponentsResponse>(
+        socket,
+        bevy_remote::builtin_methods::BRP_LIST_COMPONENTS_METHOD,
+        (),
     )
 }
 

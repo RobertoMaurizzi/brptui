@@ -20,7 +20,7 @@ use std::{
     net::SocketAddr,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     },
     thread,
     time::Duration,
@@ -39,15 +39,21 @@ struct Model {
     socket: SocketAddr,
     message_tx: mpsc::Sender<Message>,
     keybinds: KeybindSet,
+    search_filter: Arc<Mutex<Option<String>>>,
 }
 
 impl Model {
-    fn new(message_tx: mpsc::Sender<Message>, keybinds: KeybindSet) -> Self {
+    fn new(
+        message_tx: mpsc::Sender<Message>,
+        keybinds: KeybindSet,
+        search_filter: Arc<Mutex<Option<String>>>,
+    ) -> Self {
         Self {
             state: Default::default(),
             socket: brp::DEFAULT_SOCKET,
             message_tx,
             keybinds,
+            search_filter,
         }
     }
 }
@@ -204,13 +210,16 @@ fn main() -> std::io::Result<()> {
         .always("q", "quit");
 
     let (tx, rx) = mpsc::channel();
-    let mut model = Model::new(tx.clone(), keybinds);
+    let search_filter = Arc::new(Mutex::new(None::<String>));
+    let mut model = Model::new(tx.clone(), keybinds, search_filter.clone());
 
     let events_tx = tx.clone();
     thread::spawn(move || events::handle_events(events_tx));
 
     let querying_tx = tx.clone();
-    thread::spawn(move || brp::handle_entity_querying(querying_tx, &model.socket));
+    thread::spawn(move || {
+        brp::handle_entity_querying(querying_tx, &model.socket, search_filter.clone())
+    });
 
     let resource_tx = tx.clone();
     thread::spawn(move || brp::handle_resource_querying(resource_tx, &model.socket));
@@ -1039,14 +1048,29 @@ fn handle_toggle_search(model: &mut Model) -> Option<Message> {
             search.query.clear();
             *focus = Focus::Search;
         }
+        push_search_filter(model);
     }
     None
+}
+
+fn push_search_filter(model: &Model) {
+    if let State::Connected { search, .. } = &model.state {
+        let query = if search.active && !search.query.is_empty() {
+            Some(search.query.clone())
+        } else {
+            None
+        };
+        if let Ok(mut guard) = model.search_filter.lock() {
+            *guard = query;
+        }
+    }
 }
 
 fn handle_search_char(model: &mut Model, c: char) -> Option<Message> {
     if let State::Connected { search, .. } = &mut model.state {
         if search.active {
             search.query.push(c);
+            push_search_filter(model);
         }
     }
     None
@@ -1056,6 +1080,7 @@ fn handle_search_backspace(model: &mut Model) -> Option<Message> {
     if let State::Connected { search, .. } = &mut model.state {
         if search.active {
             search.query.pop();
+            push_search_filter(model);
         }
     }
     None
@@ -1112,6 +1137,7 @@ fn handle_search_escape(model: &mut Model) -> Option<Message> {
         } else {
             search.query.clear();
         }
+        push_search_filter(model);
     }
     None
 }
