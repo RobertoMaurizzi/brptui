@@ -37,6 +37,7 @@ fn handle_key(key: event::KeyEvent) -> Option<Message> {
         KeyCode::Delete | KeyCode::Char('x') => Some(Message::Delete),
         KeyCode::Char('q') => Some(Message::Quit),
         KeyCode::Char('s') => Some(Message::ToggleSearch),
+        KeyCode::Tab => Some(Message::ToggleTab),
         KeyCode::Enter => Some(Message::SearchConfirm),
         KeyCode::Esc => Some(Message::SearchEscape),
         KeyCode::Backspace => Some(Message::SearchBackspace),

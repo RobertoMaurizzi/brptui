@@ -5,8 +5,10 @@ use bevy_ecs::entity::Entity;
 use bevy_remote::{
     builtin_methods::{
         BrpDespawnEntityParams, BrpGetComponentsParams, BrpGetComponentsResponse,
-        BrpListComponentsParams, BrpListComponentsResponse, BrpQuery, BrpQueryFilter,
-        BrpQueryParams, BrpQueryResponse, BrpRemoveComponentsParams, ComponentSelector,
+        BrpGetResourcesParams, BrpGetResourcesResponse, BrpListComponentsParams,
+        BrpListComponentsResponse, BrpListResourcesResponse, BrpQuery, BrpQueryFilter,
+        BrpQueryParams, BrpQueryResponse, BrpRemoveComponentsParams, BrpRemoveResourcesParams,
+        ComponentSelector,
     },
     BrpPayload, BrpRequest,
 };
@@ -181,6 +183,54 @@ fn build_ancestor_list(
 
     ancestors.reverse();
     ancestors
+}
+
+pub fn handle_resource_querying(tx: mpsc::Sender<Message>, socket: &SocketAddr) {
+    let mut last_time = Instant::now();
+    let mut was_connected = false;
+    loop {
+        if let Ok(response) = resource_list_request(socket) {
+            was_connected = true;
+            tx.send(Message::UpdateResources(response)).unwrap();
+        } else {
+            if was_connected {
+                was_connected = false;
+                tx.send(Message::CommunicationFailed).unwrap();
+            }
+        }
+
+        let elapsed = last_time.elapsed();
+        last_time = Instant::now();
+        std::thread::sleep(QUERY_COOLDOWN.saturating_sub(elapsed));
+    }
+}
+
+pub fn handle_resource_value_querying(
+    tx: mpsc::Sender<Message>,
+    socket: &SocketAddr,
+    resource: String,
+    quit: ThreadQuitToken,
+) {
+    let params = BrpGetResourcesParams { resource };
+
+    let mut last_time = Instant::now();
+    loop {
+        if quit.should_quit() {
+            return;
+        }
+
+        if let Ok(response) = resource_get_request(socket, params.clone()) {
+            tx.send(Message::UpdateResourceValue(Some(response.value)))
+                .unwrap();
+        } else {
+            tx.send(Message::UpdateResourceValue(None)).unwrap();
+            return;
+        }
+
+        let elapsed = last_time.elapsed();
+        last_time = Instant::now();
+        std::thread::sleep(QUERY_COOLDOWN.saturating_sub(elapsed));
+    }
 }
 
 fn flatten_entity<'a>(
@@ -365,6 +415,39 @@ pub fn list_request(
     request::<BrpListComponentsParams, BrpListComponentsResponse>(
         socket,
         bevy_remote::builtin_methods::BRP_LIST_COMPONENTS_METHOD,
+        params,
+    )
+}
+
+/// Post a `world.list_resources` request.
+pub fn resource_list_request(socket: &SocketAddr) -> anyhow::Result<BrpListResourcesResponse> {
+    request::<(), BrpListResourcesResponse>(
+        socket,
+        bevy_remote::builtin_methods::BRP_LIST_RESOURCES_METHOD,
+        (),
+    )
+}
+
+/// Post a `world.get_resources` request.
+pub fn resource_get_request(
+    socket: &SocketAddr,
+    params: BrpGetResourcesParams,
+) -> anyhow::Result<BrpGetResourcesResponse> {
+    request::<BrpGetResourcesParams, BrpGetResourcesResponse>(
+        socket,
+        bevy_remote::builtin_methods::BRP_GET_RESOURCE_METHOD,
+        params,
+    )
+}
+
+/// Post a `world.remove_resources` request.
+pub fn resource_remove_request(
+    socket: &SocketAddr,
+    params: BrpRemoveResourcesParams,
+) -> anyhow::Result<()> {
+    request::<BrpRemoveResourcesParams, ()>(
+        socket,
+        bevy_remote::builtin_methods::BRP_REMOVE_RESOURCE_METHOD,
         params,
     )
 }

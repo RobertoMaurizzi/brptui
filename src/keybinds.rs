@@ -1,7 +1,7 @@
 use crate::{inspector::ValueType, Focus, State};
 use ratatui::{
     prelude::{Buffer, Rect},
-    style::{Style, Stylize},
+    style::Style,
     text::{Line, Span},
     widgets::Widget,
 };

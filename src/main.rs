@@ -1,5 +1,7 @@
 use bevy_ecs::entity::Entity;
-use bevy_remote::builtin_methods::{BrpDespawnEntityParams, BrpRemoveComponentsParams};
+use bevy_remote::builtin_methods::{
+    BrpDespawnEntityParams, BrpRemoveComponentsParams, BrpRemoveResourcesParams,
+};
 use brp::{flatten_hierarchy, handle_components_querying, search_entities, EntityMeta};
 use disqualified::ShortName;
 use inspector::{Inspector, InspectorState, ValueType};
@@ -54,6 +56,7 @@ impl Model {
 enum State {
     Connected {
         focus: Focus,
+        tab: Tab,
         entities: Vec<EntityMeta>,
         entities_list: PaginatedListState,
         components: Vec<(String, Value)>,
@@ -62,6 +65,11 @@ enum State {
         inspector: InspectorState,
         search: SearchState,
         expanded: HashMap<Entity, bool>,
+        resources: Vec<String>,
+        resources_list: PaginatedListState,
+        selected_resource: Option<String>,
+        resource_value: Option<Value>,
+        resource_thread_quitter: Option<ThreadQuitToken>,
     },
     Disconnected {
         error: Option<String>,
@@ -91,6 +99,9 @@ enum Message {
     SpawnComponnentsThread,
     UpdateEntities(Vec<EntityMeta>),
     UpdateComponents(Vec<(String, Value)>),
+    UpdateResources(Vec<String>),
+    UpdateResourceValue(Option<Value>),
+    SpawnResourceThread,
     CommunicationFailed,
     #[allow(dead_code)]
     CommunicationError(String),
@@ -99,6 +110,7 @@ enum Message {
     SearchBackspace,
     SearchConfirm,
     SearchEscape,
+    ToggleTab,
     Quit,
 }
 
@@ -108,7 +120,15 @@ enum Focus {
     Entities,
     Components,
     Inspector,
+    Resources,
     Search,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    #[default]
+    Entities,
+    Resources,
 }
 
 #[derive(Debug, Default)]
@@ -134,6 +154,14 @@ impl SearchState {
         let q = self.query.to_lowercase();
         ShortName(name).to_string().to_lowercase().contains(&q)
             || value_to_string(value).to_lowercase().contains(&q)
+    }
+
+    fn matches_resource(&self, path: &str) -> bool {
+        if !self.active || self.query.is_empty() {
+            return true;
+        }
+        let q = self.query.to_lowercase();
+        ShortName(path).to_string().to_lowercase().contains(&q)
     }
 }
 
@@ -161,9 +189,11 @@ fn main() -> std::io::Result<()> {
         .when_searching("Esc", "cancel")
         .always("Enter", "expand/collapse")
         .always("s", "search")
+        .always("Tab", "switch tab")
         .when_focus("x", "despawn", [Focus::Entities])
         .when_focus("x", "remove", [Focus::Components])
-        .when_focus("[]", "move page", [Focus::Entities, Focus::Components])
+        .when_focus("x", "remove", [Focus::Resources])
+        .when_focus("[]", "move page", [Focus::Entities, Focus::Components, Focus::Resources])
         .when_inspector_value("t", "toggle", [ValueType::Bool])
         .when_inspector_value("e", "edit", [ValueType::Number, ValueType::String])
         .when_connected("←↓↑→", "move")
@@ -177,6 +207,9 @@ fn main() -> std::io::Result<()> {
 
     let querying_tx = tx.clone();
     thread::spawn(move || brp::handle_entity_querying(querying_tx, &model.socket));
+
+    let resource_tx = tx.clone();
+    thread::spawn(move || brp::handle_resource_querying(resource_tx, &model.socket));
 
     const RENDER_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -214,12 +247,41 @@ fn view(model: &mut Model, frame: &mut Frame) {
         .spacing(1)
         .split(frame.area());
 
-    let text = Text::styled(" brptui ", Style::default().fg(WHITE).bg(PRIMARY_COLOR));
+    let is_entities_tab = !matches!(
+        model.state,
+        State::Connected {
+            tab: Tab::Resources,
+            ..
+        }
+    );
+
+    let header_spans = if let State::Connected { .. } = &model.state {
+        let entities_style = if is_entities_tab {
+            Style::default().fg(WHITE).bg(PRIMARY_COLOR)
+        } else {
+            Style::default().dim()
+        };
+        let resources_style = if !is_entities_tab {
+            Style::default().fg(WHITE).bg(PRIMARY_COLOR)
+        } else {
+            Style::default().dim()
+        };
+        vec![
+            Span::styled(" brptui ", Style::default().fg(WHITE).bg(PRIMARY_COLOR)),
+            Span::raw(" "),
+            Span::styled(" Entities ", entities_style),
+            Span::styled(" Resources ", resources_style),
+        ]
+    } else {
+        vec![Span::styled(" brptui ", Style::default().fg(WHITE).bg(PRIMARY_COLOR))]
+    };
+    let text = Text::from(Line::from(header_spans));
     frame.render_widget(Paragraph::new(text), layout[0]);
 
     match &mut model.state {
         State::Connected {
             focus,
+            tab,
             entities,
             entities_list,
             components,
@@ -227,11 +289,99 @@ fn view(model: &mut Model, frame: &mut Frame) {
             inspector,
             search,
             expanded,
+            resources,
+            resources_list,
+            resource_value,
+            selected_resource,
             ..
         } => {
             let search_area = layout[2];
             let body_area = layout[1];
 
+            if *tab == Tab::Resources {
+                let search_text = if search.active {
+                    format!("Search: {} |", search.query)
+                } else {
+                    format!("{} resources", resources.len())
+                };
+                let search_style = if search.active {
+                    Style::default().fg(PRIMARY_COLOR).bold()
+                } else {
+                    Style::default().dim()
+                };
+                frame.render_widget(Paragraph::new(search_text).style(search_style), search_area);
+
+                let body_layout = Layout::new(
+                    Direction::Horizontal,
+                    [Constraint::Fill(1), Constraint::Fill(2)],
+                )
+                .split(body_area);
+
+                let resources_block = Block::default()
+                    .borders(Borders::RIGHT)
+                    .border_type(BorderType::Thick)
+                    .border_style(border_style(matches!(
+                        focus,
+                        Focus::Resources | Focus::Inspector
+                    )));
+
+                let inspector_block = Block::default()
+                    .padding(Padding::left(1))
+                    .borders(Borders::LEFT)
+                    .border_type(BorderType::Thick)
+                    .border_style(border_style(matches!(focus, Focus::Inspector)));
+
+                let filtered: Vec<_> = resources
+                    .iter()
+                    .filter(|r| search.matches_resource(r))
+                    .collect();
+
+                if !filtered.is_empty() {
+                    frame.render_stateful_widget(
+                        PaginatedList::new(
+                            filtered
+                                .iter()
+                                .map(|r| ShortName(r).to_string())
+                                .map(Span::raw)
+                                .map(Span::bold)
+                                .map(Line::from),
+                            *focus == Focus::Resources,
+                        )
+                        .block(resources_block),
+                        body_layout[0],
+                        resources_list,
+                    );
+                } else {
+                    frame.render_widget(
+                        Paragraph::new("Nothing to show")
+                            .bold()
+                            .block(resources_block),
+                        body_layout[0],
+                    );
+                }
+
+                if let Some(value) = resource_value {
+                    frame.render_stateful_widget(
+                        Inspector::new(value, *focus == Focus::Inspector)
+                            .block(inspector_block),
+                        body_layout[1],
+                        inspector,
+                    );
+                } else if selected_resource.is_some() {
+                    frame.render_widget(
+                        Paragraph::new(vec![
+                            Line::from(Span::raw("Cannot display this resource").bold()),
+                            Line::from(""),
+                            Line::from(
+                                "The resource type may not implement Reflect,\nor the Bevy app may not have registered it for reflection.",
+                            )
+                            .dim(),
+                        ])
+                        .block(inspector_block),
+                        body_layout[1],
+                    );
+                }
+            } else {
             let search_results = if !search.query.is_empty() {
                 search_entities(entities, &search.query)
             } else {
@@ -351,6 +501,7 @@ fn view(model: &mut Model, frame: &mut Frame) {
                     );
                 }
             }
+            }
         }
         State::Disconnected { error } => {
             let error_text = error.as_deref().unwrap_or("Disconnected");
@@ -415,6 +566,9 @@ fn update(model: &mut Model, msg: Message) -> Option<Message> {
         Message::SpawnComponnentsThread => handle_spawn_components_thread(model),
         Message::UpdateEntities(e) => handle_update_entities(model, e),
         Message::UpdateComponents(c) => handle_update_components(model, c),
+        Message::UpdateResources(r) => handle_update_resources(model, r),
+        Message::UpdateResourceValue(v) => handle_update_resource_value(model, v),
+        Message::SpawnResourceThread => handle_spawn_resource_thread(model),
         Message::CommunicationFailed => handle_communication_failed(model),
         Message::CommunicationError(err) => handle_communication_error(model, err),
         Message::ToggleSearch => handle_toggle_search(model),
@@ -422,6 +576,7 @@ fn update(model: &mut Model, msg: Message) -> Option<Message> {
         Message::SearchBackspace => handle_search_backspace(model),
         Message::SearchConfirm => handle_search_confirm(model),
         Message::SearchEscape => handle_search_escape(model),
+        Message::ToggleTab => handle_toggle_tab(model),
         Message::Quit => handle_quit(model),
     }
 }
@@ -431,10 +586,12 @@ fn update(model: &mut Model, msg: Message) -> Option<Message> {
 // ---------------------------------------------------------------------------
 
 fn handle_move_left(model: &mut Model) -> Option<Message> {
-    if let State::Connected { focus, .. } = &mut model.state {
-        *focus = match *focus {
-            Focus::Search | Focus::Components => Focus::Entities,
-            Focus::Inspector => Focus::Components,
+    if let State::Connected { focus, tab, .. } = &mut model.state {
+        *focus = match (*focus, *tab) {
+            (Focus::Search, _) | (Focus::Components, _) => Focus::Entities,
+            (Focus::Inspector, Tab::Resources) => Focus::Resources,
+            (Focus::Inspector, _) => Focus::Components,
+            (Focus::Resources, _) => Focus::Entities,
             _ => *focus,
         };
     }
@@ -443,12 +600,16 @@ fn handle_move_left(model: &mut Model) -> Option<Message> {
 
 fn handle_move_right(model: &mut Model) -> Option<Message> {
     if let State::Connected {
-        focus, components, ..
+        focus,
+        tab,
+        components,
+        ..
     } = &mut model.state
     {
-        *focus = match *focus {
-            Focus::Entities if !components.is_empty() => Focus::Components,
-            Focus::Components | Focus::Search => Focus::Inspector,
+        *focus = match (*focus, *tab) {
+            (Focus::Entities, _) if !components.is_empty() => Focus::Components,
+            (Focus::Components, _) | (Focus::Search, _) => Focus::Inspector,
+            (Focus::Resources, _) => Focus::Inspector,
             _ => *focus,
         };
     }
@@ -472,6 +633,12 @@ fn handle_move_up(model: &mut Model) -> Option<Message> {
                     inspector.select_previous();
                 }
             }
+            Focus::Resources => {
+                if let State::Connected { resources_list, .. } = &mut model.state {
+                    resources_list.select_previous();
+                }
+                return Some(Message::SpawnResourceThread);
+            }
         }
     }
     None
@@ -494,6 +661,12 @@ fn handle_move_down(model: &mut Model) -> Option<Message> {
                     inspector.select_next();
                 }
             }
+            Focus::Resources => {
+                if let State::Connected { resources_list, .. } = &mut model.state {
+                    resources_list.select_next();
+                }
+                return Some(Message::SpawnResourceThread);
+            }
         }
     }
     None
@@ -510,6 +683,12 @@ fn handle_page_up(model: &mut Model) -> Option<Message> {
                 if let State::Connected { components_list, .. } = &mut model.state {
                     components_list.select_previous_page();
                 }
+            }
+            Focus::Resources => {
+                if let State::Connected { resources_list, .. } = &mut model.state {
+                    resources_list.select_previous_page();
+                }
+                return Some(Message::SpawnResourceThread);
             }
             Focus::Inspector => {}
         }
@@ -528,6 +707,12 @@ fn handle_page_down(model: &mut Model) -> Option<Message> {
                 if let State::Connected { components_list, .. } = &mut model.state {
                     components_list.select_next_page();
                 }
+            }
+            Focus::Resources => {
+                if let State::Connected { resources_list, .. } = &mut model.state {
+                    resources_list.select_next_page();
+                }
+                return Some(Message::SpawnResourceThread);
             }
             Focus::Inspector => {}
         }
@@ -551,6 +736,11 @@ fn handle_home(model: &mut Model) -> Option<Message> {
                     inspector.select_first();
                 }
             }
+            Focus::Resources => {
+                if let State::Connected { resources_list, .. } = &mut model.state {
+                    resources_list.select_first();
+                }
+            }
         }
     }
     None
@@ -570,6 +760,11 @@ fn handle_end(model: &mut Model) -> Option<Message> {
             Focus::Inspector => {
                 if let State::Connected { inspector, .. } = &mut model.state {
                     inspector.select_last();
+                }
+            }
+            Focus::Resources => {
+                if let State::Connected { resources_list, .. } = &mut model.state {
+                    resources_list.select_last();
                 }
             }
         }
@@ -598,6 +793,8 @@ fn handle_delete(model: &mut Model) -> Option<Message> {
         components_list,
         expanded,
         search,
+        resources,
+        resources_list,
         ..
     } = &model.state
     {
@@ -647,6 +844,21 @@ fn handle_delete(model: &mut Model) -> Option<Message> {
                 }
             }
             Focus::Inspector => {}
+            Focus::Resources => {
+                let filtered: Vec<_> = resources
+                    .iter()
+                    .filter(|path| search.matches_resource(path))
+                    .collect();
+                if let Some(resource) = filtered.get(resources_list.selected()) {
+                    let resource = (*resource).clone();
+                    thread::spawn(move || {
+                        let _ = brp::resource_remove_request(
+                            &socket,
+                            BrpRemoveResourcesParams { resource },
+                        );
+                    });
+                }
+            }
         }
     }
     None
@@ -710,6 +922,7 @@ fn handle_update_entities(model: &mut Model, new_entities: Vec<EntityMeta>) -> O
     } else {
         model.state = State::Connected {
             focus: Focus::default(),
+            tab: Tab::default(),
             entities: new_entities,
             entities_list: PaginatedListState::default(),
             components: Vec::new(),
@@ -718,6 +931,11 @@ fn handle_update_entities(model: &mut Model, new_entities: Vec<EntityMeta>) -> O
             inspector: InspectorState::default(),
             search: SearchState::default(),
             expanded: HashMap::new(),
+            resources: Vec::new(),
+            resources_list: PaginatedListState::default(),
+            selected_resource: None,
+            resource_value: None,
+            resource_thread_quitter: None,
         };
         return Some(Message::SpawnComponnentsThread);
     }
@@ -727,6 +945,60 @@ fn handle_update_entities(model: &mut Model, new_entities: Vec<EntityMeta>) -> O
 fn handle_update_components(model: &mut Model, new_components: Vec<(String, Value)>) -> Option<Message> {
     if let State::Connected { components, .. } = &mut model.state {
         *components = new_components;
+    }
+    None
+}
+
+fn handle_update_resources(model: &mut Model, new_resources: Vec<String>) -> Option<Message> {
+    if let State::Connected { resources, .. } = &mut model.state {
+        *resources = new_resources;
+    }
+    None
+}
+
+fn handle_update_resource_value(model: &mut Model, value: Option<Value>) -> Option<Message> {
+    if let State::Connected { resource_value, .. } = &mut model.state {
+        *resource_value = value;
+    }
+    None
+}
+
+fn handle_spawn_resource_thread(model: &mut Model) -> Option<Message> {
+    if let State::Connected {
+        resources,
+        resources_list,
+        search,
+        resource_thread_quitter,
+        selected_resource,
+        resource_value,
+        ..
+    } = &mut model.state
+    {
+        if let Some(quitter) = resource_thread_quitter {
+            quitter.quit();
+        }
+
+        let filtered: Vec<_> = resources
+            .iter()
+            .filter(|path| search.matches_resource(path))
+            .collect();
+
+        let resource_path = filtered
+            .get(resources_list.selected())
+            .cloned()
+            .cloned();
+
+        if let Some(resource_path) = resource_path {
+            let tx = model.message_tx.clone();
+            let socket = model.socket;
+            let quitter = ThreadQuitToken::new();
+            *resource_thread_quitter = Some(quitter.clone());
+            *selected_resource = Some(resource_path.clone());
+            *resource_value = None;
+            thread::spawn(move || {
+                brp::handle_resource_value_querying(tx, &socket, resource_path, quitter)
+            });
+        }
     }
     None
 }
@@ -835,6 +1107,22 @@ fn handle_search_escape(model: &mut Model) -> Option<Message> {
             }
         } else {
             search.query.clear();
+        }
+    }
+    None
+}
+
+fn handle_toggle_tab(model: &mut Model) -> Option<Message> {
+    if let State::Connected { focus, tab, .. } = &mut model.state {
+        match tab {
+            Tab::Entities => {
+                *tab = Tab::Resources;
+                *focus = Focus::Resources;
+            }
+            Tab::Resources => {
+                *tab = Tab::Entities;
+                *focus = Focus::Entities;
+            }
         }
     }
     None
