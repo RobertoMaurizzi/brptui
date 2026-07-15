@@ -145,6 +145,10 @@ impl SearchState {
         let q = self.query.to_lowercase();
         entity.name().to_lowercase().contains(&q)
             || entity.id.to_string().contains(&q)
+            || entity
+                .component_names
+                .iter()
+                .any(|c| c.to_lowercase().contains(&q))
     }
 
     fn matches_component(&self, name: &str, value: &Value) -> bool {
@@ -188,7 +192,7 @@ fn main() -> std::io::Result<()> {
         .when_searching("Enter", "confirm")
         .when_searching("Esc", "cancel")
         .always("Enter", "expand/collapse")
-        .always("s", "search")
+        .always("/", "search")
         .always("Tab", "switch tab")
         .when_focus("x", "despawn", [Focus::Entities])
         .when_focus("x", "remove", [Focus::Components])
@@ -530,7 +534,7 @@ fn preprocess_message(model: &Model, msg: Message) -> Option<Message> {
 
     if search_active {
         match msg {
-            Message::ToggleSearch => return Some(Message::SearchChar('s')),
+            Message::ToggleSearch => return Some(Message::SearchChar('/')),
             Message::MoveLeft | Message::MoveRight => {
                 return None; // Ignore left/right while searching
             }

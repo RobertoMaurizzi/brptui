@@ -34,6 +34,7 @@ pub struct EntityMeta {
     pub name: Option<String>,
     pub parent: Option<Entity>,
     pub children: Vec<Entity>,
+    pub component_names: Vec<String>,
 }
 
 impl EntityMeta {
@@ -113,8 +114,12 @@ pub fn search_entities(entities: &[EntityMeta], query: &str) -> Vec<SearchResult
     for entity in entities {
         let name = entity.name().to_lowercase();
         let id_str = entity.id.to_string();
+        let has_matching_component = entity
+            .component_names
+            .iter()
+            .any(|c| c.to_lowercase().contains(&q));
 
-        if name.contains(&q) || id_str.contains(&q) {
+        if name.contains(&q) || id_str.contains(&q) || has_matching_component {
             let path = build_entity_path(entity, &entity_map);
             let ancestors = build_ancestor_list(entity, &entity_map);
             results.push(SearchResult {
@@ -260,11 +265,7 @@ pub fn handle_entity_querying(tx: mpsc::Sender<Message>, socket: &SocketAddr) {
     loop {
         let params = BrpQueryParams {
             data: BrpQuery {
-                option: ComponentSelector::Paths(vec![
-                    "bevy_ecs::name::Name".to_string(),
-                    "bevy_ecs::hierarchy::ChildOf".to_string(),
-                    "bevy_ecs::hierarchy::Children".to_string(),
-                ]),
+                option: ComponentSelector::All,
                 ..Default::default()
             },
             filter: BrpQueryFilter::default(),
@@ -296,11 +297,14 @@ pub fn handle_entity_querying(tx: mpsc::Sender<Message>, socket: &SocketAddr) {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let component_names: Vec<String> =
+                        row.components.keys().cloned().collect();
                     EntityMeta {
                         id: row.entity,
                         name,
                         parent,
                         children,
+                        component_names,
                     }
                 })
                 .collect();
